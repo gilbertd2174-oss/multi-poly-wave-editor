@@ -8,8 +8,53 @@
 
 namespace multipoly
 {
-static constexpr int kFrameSamples = 2048;
-static constexpr int kMaxFrames    = 64;
+static constexpr int kMinFrameSamples = 128;
+static constexpr int kMaxFrameSamples = 4096;
+static constexpr int kDefaultFrameSamples = 2048;
+static constexpr int kMaxFrames = 64;
+
+enum class InstrumentSelection
+{
+    KorgMultiPoly = 1,
+    KorgModwave = 2,
+    KorgModwave256 = 3,
+    AbletonWavetable = 4,
+    SerumVitalPigments = 5,
+    BlofeldRetro128 = 6,
+    Eurorack256 = 7,
+    Custom = 8
+};
+
+struct InstrumentPresetSpec
+{
+    InstrumentSelection id;
+    const char* name;
+    const char* category; // "Korg", "Soft Synth", "Hardware / Euro", "Custom"
+    int samplesPerFrame;
+    int recommendedMaxFrames;
+    const char* notes;
+};
+
+static constexpr std::array<InstrumentPresetSpec, 8> kInstrumentPresets {{
+    { InstrumentSelection::KorgMultiPoly,    "Korg Multi/Poly (2048)",           "Korg",             2048, 64, "2048 samples/frame, up to 64 frames" },
+    { InstrumentSelection::KorgModwave,      "Korg Modwave (2048)",             "Korg",             2048, 64, "2048 samples/frame, up to 64 frames" },
+    { InstrumentSelection::KorgModwave256,   "Korg Modwave 16-bit (256)",       "Korg",              256, 64, "256 samples/frame for 16-bit Modwave banks" },
+    { InstrumentSelection::AbletonWavetable, "Ableton Wavetable (1024)",        "Soft Synth",       1024, 64, "1024 samples/frame native resolution" },
+    { InstrumentSelection::SerumVitalPigments,"Serum / Vital / Pigments (2048)","Soft Synth",       2048, 64, "2048 samples/frame standard table size" },
+    { InstrumentSelection::BlofeldRetro128, "Waldorf Blofeld / Retro (128)",   "Hardware / Euro",   128, 64, "128 samples/frame compact table size" },
+    { InstrumentSelection::Eurorack256,     "WaveEdit / Eurorack 256 (256)",   "Hardware / Euro",   256, 64, "256 samples/frame modular wavetable bank" },
+    { InstrumentSelection::Custom,           "Custom Frame Size",               "Custom",           2048, 64, "Manual frame length (128-4096 samples)" }
+}};
+
+inline const InstrumentPresetSpec& getInstrumentPresetSpec(InstrumentSelection sel) noexcept
+{
+    for (const auto& spec : kInstrumentPresets)
+    {
+        if (spec.id == sel)
+            return spec;
+    }
+    return kInstrumentPresets.front();
+}
 
 class WavetableBuffer
 {
@@ -19,15 +64,47 @@ public:
         loadDefaultSawToSine();
     }
 
+    void setSamplesPerFrame(int newSamplesPerFrame, bool rebuildDefaultIfEmpty = false)
+    {
+        const int clamped = std::clamp(newSamplesPerFrame, kMinFrameSamples, kMaxFrameSamples);
+        if (clamped == samplesPerFrame)
+            return;
+
+        std::array<std::array<float, kMaxFrameSamples>, kMaxFrames> resized {};
+        for (int f = 0; f < kMaxFrames; ++f)
+        {
+            for (int s = 0; s < clamped; ++s)
+            {
+                const double srcPos = (clamped > 1)
+                    ? (static_cast<double>(s) / static_cast<double>(clamped - 1)) *
+                      static_cast<double>(std::max(1, samplesPerFrame - 1))
+                    : 0.0;
+                const int idx0 = std::clamp(static_cast<int>(std::floor(srcPos)), 0, samplesPerFrame - 1);
+                const int idx1 = std::clamp(idx0 + 1, 0, samplesPerFrame - 1);
+                const float frac = static_cast<float>(srcPos - std::floor(srcPos));
+                const float v0 = frames[static_cast<size_t>(f)][static_cast<size_t>(idx0)];
+                const float v1 = frames[static_cast<size_t>(f)][static_cast<size_t>(idx1)];
+                resized[static_cast<size_t>(f)][static_cast<size_t>(s)] = v0 + frac * (v1 - v0);
+            }
+        }
+
+        samplesPerFrame = clamped;
+        frames = resized;
+        if (rebuildDefaultIfEmpty)
+            loadDefaultSawToSine();
+    }
+
+    int getSamplesPerFrame() const noexcept { return samplesPerFrame; }
+
     void loadDefaultSawToSine()
     {
         numActiveFrames = kMaxFrames;
         for (int f = 0; f < kMaxFrames; ++f)
         {
             const float mix = static_cast<float>(f) / static_cast<float>(kMaxFrames - 1);
-            for (int s = 0; s < kFrameSamples; ++s)
+            for (int s = 0; s < samplesPerFrame; ++s)
             {
-                const float phase = static_cast<float>(s) / static_cast<float>(kFrameSamples);
+                const float phase = static_cast<float>(s) / static_cast<float>(samplesPerFrame);
                 const float saw   = 2.0f * phase - 1.0f;
                 const float sine  = std::sin(juce::MathConstants<float>::twoPi * phase);
                 frames[static_cast<size_t>(f)][static_cast<size_t>(s)] =
@@ -41,11 +118,11 @@ public:
     {
         const int n = static_cast<int>(mono.size());
         const double sr = (sampleRate > 1000.0) ? sampleRate : 48000.0;
-        const int minLag = std::max(8, static_cast<int>(sr / 1200.0)); // up to ~1200 Hz
-        const int maxLag = std::min(n / 2, static_cast<int>(sr / 45.0)); // down to ~45 Hz
+        const int minLag = std::max(8, static_cast<int>(sr / 1200.0));
+        const int maxLag = std::min(n / 2, static_cast<int>(sr / 45.0));
 
         if (n < minLag + 16 || maxLag <= minLag)
-            return static_cast<double>(kFrameSamples);
+            return static_cast<double>(samplesPerFrame);
 
         const int winLen = std::min(n, maxLag * 2);
         double bestCorr = -1.0;
@@ -76,7 +153,6 @@ public:
             }
         }
 
-        // If no clear periodicity is found, fall back to evenly spaced slicing
         if (bestCorr < 0.35)
             return 0.0;
 
@@ -109,7 +185,6 @@ public:
         juce::AudioBuffer<float> tempBuffer(static_cast<int>(reader->numChannels), totalSourceSamples);
         reader->read(&tempBuffer, 0, totalSourceSamples, 0, true, true);
 
-        // Downmix to mono
         std::vector<float> mono(static_cast<size_t>(totalSourceSamples), 0.0f);
         const int numCh = tempBuffer.getNumChannels();
         for (int c = 0; c < numCh; ++c)
@@ -126,7 +201,7 @@ public:
         for (int f = 0; f < clampedFrames; ++f)
         {
             double sliceStart = 0.0;
-            double sliceLen = static_cast<double>(kFrameSamples);
+            double sliceLen = static_cast<double>(samplesPerFrame);
 
             if (periodSamples > 4.0)
             {
@@ -138,16 +213,16 @@ public:
             }
             else
             {
-                const double maxStart = std::max(0.0, static_cast<double>(totalSourceSamples) - kFrameSamples);
+                const double maxStart = std::max(0.0, static_cast<double>(totalSourceSamples) - samplesPerFrame);
                 sliceStart = (clampedFrames > 1)
                     ? (static_cast<double>(f) / static_cast<double>(clampedFrames - 1)) * maxStart
                     : 0.0;
-                sliceLen = static_cast<double>(kFrameSamples);
+                sliceLen = static_cast<double>(samplesPerFrame);
             }
 
-            for (int s = 0; s < kFrameSamples; ++s)
+            for (int s = 0; s < samplesPerFrame; ++s)
             {
-                const double u = static_cast<double>(s) / static_cast<double>(kFrameSamples);
+                const double u = static_cast<double>(s) / static_cast<double>(samplesPerFrame);
                 const double srcIdxExact = sliceStart + u * sliceLen;
                 const int idx0 = std::clamp(static_cast<int>(std::floor(srcIdxExact)), 0, totalSourceSamples - 1);
                 const int idx1 = std::clamp(idx0 + 1, 0, totalSourceSamples - 1);
@@ -166,15 +241,15 @@ public:
     void setSampleAtFrame(int frameIndex, int sampleIndex, float value) noexcept
     {
         const int f = std::clamp(frameIndex, 0, kMaxFrames - 1);
-        const int s = std::clamp(sampleIndex, 0, kFrameSamples - 1);
+        const int s = std::clamp(sampleIndex, 0, samplesPerFrame - 1);
         frames[static_cast<size_t>(f)][static_cast<size_t>(s)] = std::clamp(value, -1.0f, 1.0f);
     }
 
     void drawLineInFrame(int frameIndex, int s0, float v0, int s1, float v1) noexcept
     {
         const int f = std::clamp(frameIndex, 0, kMaxFrames - 1);
-        s0 = std::clamp(s0, 0, kFrameSamples - 1);
-        s1 = std::clamp(s1, 0, kFrameSamples - 1);
+        s0 = std::clamp(s0, 0, samplesPerFrame - 1);
+        s1 = std::clamp(s1, 0, samplesPerFrame - 1);
         v0 = std::clamp(v0, -1.0f, 1.0f);
         v1 = std::clamp(v1, -1.0f, 1.0f);
 
@@ -188,10 +263,10 @@ public:
         }
     }
 
-    bool exportMultiPolyWav(const juce::File& targetFile, double sampleRate, juce::String& errorOut) const
+    bool exportWavetableWav(const juce::File& targetFile, double sampleRate, juce::String& errorOut) const
     {
         const int active = std::clamp(numActiveFrames, 1, kMaxFrames);
-        const int totalSamples = active * kFrameSamples;
+        const int totalSamples = active * samplesPerFrame;
 
         juce::AudioBuffer<float> outBuffer(1, totalSamples);
         float* dst = outBuffer.getWritePointer(0);
@@ -199,7 +274,7 @@ public:
         for (int f = 0; f < active; ++f)
         {
             const auto& frame = frames[static_cast<size_t>(f)];
-            std::copy(frame.begin(), frame.end(), dst + (f * kFrameSamples));
+            std::copy(frame.begin(), frame.begin() + samplesPerFrame, dst + (f * samplesPerFrame));
         }
 
         if (targetFile.existsAsFile())
@@ -247,9 +322,9 @@ public:
         const float fFrac = exactFrame - static_cast<float>(f0);
 
         const float wrappedPhase = phase0to1 - std::floor(phase0to1);
-        const float exactSample = wrappedPhase * static_cast<float>(kFrameSamples);
-        const int s0 = static_cast<int>(std::floor(exactSample)) % kFrameSamples;
-        const int s1 = (s0 + 1) % kFrameSamples;
+        const float exactSample = wrappedPhase * static_cast<float>(samplesPerFrame);
+        const int s0 = static_cast<int>(std::floor(exactSample)) % samplesPerFrame;
+        const int s1 = (s0 + 1) % samplesPerFrame;
         const float sFrac = exactSample - std::floor(exactSample);
 
         const float a0 = frames[static_cast<size_t>(f0)][static_cast<size_t>(s0)];
@@ -269,8 +344,8 @@ public:
         const int active = std::clamp(numActiveFrames, 1, kMaxFrames);
         for (int f = 0; f < active; ++f)
         {
-            for (float v : frames[static_cast<size_t>(f)])
-                peak = std::max(peak, std::abs(v));
+            for (int s = 0; s < samplesPerFrame; ++s)
+                peak = std::max(peak, std::abs(frames[static_cast<size_t>(f)][static_cast<size_t>(s)]));
         }
 
         if (peak > 1.0e-6f)
@@ -278,8 +353,8 @@ public:
             const float gain = 0.98f / peak;
             for (int f = 0; f < active; ++f)
             {
-                for (float& v : frames[static_cast<size_t>(f)])
-                    v *= gain;
+                for (int s = 0; s < samplesPerFrame; ++s)
+                    frames[static_cast<size_t>(f)][static_cast<size_t>(s)] *= gain;
             }
         }
     }
@@ -287,14 +362,15 @@ public:
     int getNumActiveFrames() const noexcept { return numActiveFrames; }
     void setNumActiveFrames(int count) noexcept { numActiveFrames = std::clamp(count, 1, kMaxFrames); }
 
-    const std::array<float, kFrameSamples>& getFrame(int index) const noexcept
+    const std::array<float, kMaxFrameSamples>& getFrame(int index) const noexcept
     {
         const int safeIndex = std::clamp(index, 0, kMaxFrames - 1);
         return frames[static_cast<size_t>(safeIndex)];
     }
 
 private:
-    std::array<std::array<float, kFrameSamples>, kMaxFrames> frames {};
+    std::array<std::array<float, kMaxFrameSamples>, kMaxFrames> frames {};
+    int samplesPerFrame = kDefaultFrameSamples;
     int numActiveFrames = kMaxFrames;
 };
 } // namespace multipoly

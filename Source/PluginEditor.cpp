@@ -5,16 +5,72 @@ MultiPolyWaveEditorAudioProcessorEditor::MultiPolyWaveEditorAudioProcessorEditor
     MultiPolyWaveEditorAudioProcessor& p)
     : AudioProcessorEditor(&p), audioProcessor(p)
 {
-    setSize(740, 430);
+    setSize(840, 480);
 
     addAndMakeVisible(importButton);
     addAndMakeVisible(exportButton);
     addAndMakeVisible(pitchSliceToggle);
+    addAndMakeVisible(autoApplyToggle);
+    addAndMakeVisible(filterGroupLabel);
+    addAndMakeVisible(filterGroupBox);
+    addAndMakeVisible(instrumentSelectionLabel);
+    addAndMakeVisible(instrumentSelectionBox);
+    addAndMakeVisible(frameSizeLabel);
+    addAndMakeVisible(frameSizeBox);
     addAndMakeVisible(frameScrubSlider);
     addAndMakeVisible(frameCountSlider);
     addAndMakeVisible(frameScrubLabel);
     addAndMakeVisible(frameCountLabel);
     addAndMakeVisible(statusLabel);
+
+    filterGroupBox.addItem("All Instruments", 1);
+    filterGroupBox.addItem("Korg Only", 2);
+    filterGroupBox.addItem("Soft Synths", 3);
+    filterGroupBox.addItem("Hardware / Euro", 4);
+    filterGroupBox.setSelectedId(1, juce::dontSendNotification);
+    filterGroupBox.onChange = [this]()
+    {
+        rebuildInstrumentList(instrumentSelectionBox.getSelectedId());
+        syncStatusWithSelection();
+    };
+
+    autoApplyToggle.setToggleState(true, juce::dontSendNotification);
+    autoApplyToggle.onClick = [this]()
+    {
+        if (autoApplyToggle.getToggleState())
+            applySelectedInstrument(true);
+        else
+            syncStatusWithSelection();
+    };
+
+    rebuildInstrumentList(static_cast<int>(multipoly::InstrumentSelection::KorgMultiPoly));
+    instrumentSelectionBox.onChange = [this]()
+    {
+        if (autoApplyToggle.getToggleState())
+            applySelectedInstrument(true);
+        else
+            syncStatusWithSelection();
+    };
+
+    const int sizes[] = { 128, 256, 512, 1024, 2048, 4096 };
+    for (int sz : sizes)
+        frameSizeBox.addItem(juce::String(sz) + " samples/frame", sz);
+
+    frameSizeBox.setSelectedId(audioProcessor.getWavetableBuffer().getSamplesPerFrame(), juce::dontSendNotification);
+    frameSizeBox.onChange = [this]()
+    {
+        const int selectedSize = frameSizeBox.getSelectedId();
+        if (selectedSize > 0)
+        {
+            audioProcessor.getWavetableBuffer().setSamplesPerFrame(selectedSize, false);
+            const auto currentSel = static_cast<multipoly::InstrumentSelection>(instrumentSelectionBox.getSelectedId());
+            const auto& spec = multipoly::getInstrumentPresetSpec(currentSel);
+            if (currentSel != multipoly::InstrumentSelection::Custom && spec.samplesPerFrame != selectedSize)
+                rebuildInstrumentList(static_cast<int>(multipoly::InstrumentSelection::Custom));
+            syncStatusWithSelection();
+            repaint();
+        }
+    };
 
     pitchSliceToggle.setToggleState(audioProcessor.pitchCycleSlicing.load(), juce::dontSendNotification);
     pitchSliceToggle.onClick = [this]()
@@ -41,16 +97,89 @@ MultiPolyWaveEditorAudioProcessorEditor::MultiPolyWaveEditorAudioProcessorEditor
     frameCountSlider.onValueChange = [this]()
     {
         audioProcessor.getWavetableBuffer().setNumActiveFrames(static_cast<int>(frameCountSlider.getValue()));
+        syncStatusWithSelection();
         repaint();
     };
 
     importButton.onClick = [this]() { handleImport(); };
     exportButton.onClick = [this]() { handleExport(); };
+    syncStatusWithSelection();
+}
+
+void MultiPolyWaveEditorAudioProcessorEditor::rebuildInstrumentList(int preferredIdToKeep)
+{
+    const int filterId = filterGroupBox.getSelectedId();
+    instrumentSelectionBox.clear(juce::dontSendNotification);
+
+    int firstAddedId = 0;
+    bool keptPreferred = false;
+
+    for (const auto& spec : multipoly::kInstrumentPresets)
+    {
+        bool matches = true;
+        if (filterId == 2)
+            matches = (juce::String(spec.category) == "Korg" || spec.id == multipoly::InstrumentSelection::Custom);
+        else if (filterId == 3)
+            matches = (juce::String(spec.category) == "Soft Synth" || spec.id == multipoly::InstrumentSelection::Custom);
+        else if (filterId == 4)
+            matches = (juce::String(spec.category) == "Hardware / Euro" || spec.id == multipoly::InstrumentSelection::Custom);
+
+        if (matches)
+        {
+            const int id = static_cast<int>(spec.id);
+            instrumentSelectionBox.addItem(spec.name, id);
+            if (firstAddedId == 0)
+                firstAddedId = id;
+            if (id == preferredIdToKeep)
+                keptPreferred = true;
+        }
+    }
+
+    if (keptPreferred)
+        instrumentSelectionBox.setSelectedId(preferredIdToKeep, juce::dontSendNotification);
+    else if (firstAddedId != 0)
+        instrumentSelectionBox.setSelectedId(firstAddedId, juce::dontSendNotification);
+}
+
+void MultiPolyWaveEditorAudioProcessorEditor::applySelectedInstrument(bool applyFrameCount)
+{
+    const int id = instrumentSelectionBox.getSelectedId();
+    if (id <= 0)
+        return;
+
+    const auto sel = static_cast<multipoly::InstrumentSelection>(id);
+    const auto& spec = multipoly::getInstrumentPresetSpec(sel);
+
+    if (sel != multipoly::InstrumentSelection::Custom)
+    {
+        frameSizeBox.setSelectedId(spec.samplesPerFrame, juce::sendNotification);
+        if (applyFrameCount)
+        {
+            const int cappedFrames = std::clamp(spec.recommendedMaxFrames, 1, multipoly::kMaxFrames);
+            frameCountSlider.setValue(static_cast<double>(cappedFrames), juce::sendNotification);
+        }
+    }
+
+    syncStatusWithSelection();
+}
+
+void MultiPolyWaveEditorAudioProcessorEditor::syncStatusWithSelection()
+{
+    const int id = instrumentSelectionBox.getSelectedId();
+    const auto sel = (id > 0) ? static_cast<multipoly::InstrumentSelection>(id)
+                              : multipoly::InstrumentSelection::KorgMultiPoly;
+    const auto& spec = multipoly::getInstrumentPresetSpec(sel);
+    const int spf = audioProcessor.getWavetableBuffer().getSamplesPerFrame();
+    const int active = audioProcessor.getWavetableBuffer().getNumActiveFrames();
+
+    statusLabel.setText(juce::String(spec.name) + " | " + juce::String(spf) +
+                        " spf x " + juce::String(active) + " frames (" + juce::String(spec.notes) + ")",
+                        juce::dontSendNotification);
 }
 
 juce::Rectangle<int> MultiPolyWaveEditorAudioProcessorEditor::getWaveBounds() const noexcept
 {
-    return juce::Rectangle<int>(24, 92, getWidth() - 48, 210);
+    return juce::Rectangle<int>(24, 152, getWidth() - 48, 190);
 }
 
 void MultiPolyWaveEditorAudioProcessorEditor::applyDrawAtPoint(juce::Point<float> pt, bool isStart)
@@ -59,10 +188,11 @@ void MultiPolyWaveEditorAudioProcessorEditor::applyDrawAtPoint(juce::Point<float
     if (!bounds.contains(pt.x, pt.y) && !isDrawingWave)
         return;
 
+    const int spf = audioProcessor.getWavetableBuffer().getSamplesPerFrame();
     const float normX = std::clamp((pt.x - bounds.getX()) / std::max(1.0f, bounds.getWidth()), 0.0f, 1.0f);
     const float normY = std::clamp(1.0f - ((pt.y - bounds.getY()) / std::max(1.0f, bounds.getHeight())), 0.0f, 1.0f);
-    const int sampleIdx = std::clamp(static_cast<int>(std::round(normX * static_cast<float>(multipoly::kFrameSamples - 1))),
-                                     0, multipoly::kFrameSamples - 1);
+    const int sampleIdx = std::clamp(static_cast<int>(std::round(normX * static_cast<float>(spf - 1))),
+                                     0, spf - 1);
     const float val = normY * 2.0f - 1.0f;
     const int frameIdx = audioProcessor.previewFrameIndex.load(std::memory_order_relaxed);
 
@@ -117,9 +247,7 @@ void MultiPolyWaveEditorAudioProcessorEditor::handleImport()
             juce::String err;
             if (audioProcessor.getWavetableBuffer().importAudioFile(selected, desiredFrames, usePitch, err))
             {
-                statusLabel.setText("Imported: " + selected.getFileName() +
-                                    " (" + juce::String(desiredFrames) + " frames x 2048 samples)",
-                                    juce::dontSendNotification);
+                syncStatusWithSelection();
             }
             else
             {
@@ -131,9 +259,11 @@ void MultiPolyWaveEditorAudioProcessorEditor::handleImport()
 
 void MultiPolyWaveEditorAudioProcessorEditor::handleExport()
 {
+    const int spf = audioProcessor.getWavetableBuffer().getSamplesPerFrame();
     fileChooser = std::make_unique<juce::FileChooser>(
-        "Export Korg Multi/Poly Wavetable (16-bit Mono WAV)",
-        juce::File::getSpecialLocation(juce::File::userDesktopDirectory).getChildFile("MultiPoly_Wavetable.wav"),
+        "Export Wavetable (16-bit Mono WAV)",
+        juce::File::getSpecialLocation(juce::File::userDesktopDirectory)
+            .getChildFile("Wavetable_" + juce::String(spf) + "spf.wav"),
         "*.wav");
 
     fileChooser->launchAsync(
@@ -145,9 +275,9 @@ void MultiPolyWaveEditorAudioProcessorEditor::handleExport()
                 return;
 
             juce::String err;
-            if (audioProcessor.getWavetableBuffer().exportMultiPolyWav(target, 48000.0, err))
+            if (audioProcessor.getWavetableBuffer().exportWavetableWav(target, 48000.0, err))
             {
-                statusLabel.setText("Exported Multi/Poly WAV: " + target.getFullPathName(),
+                statusLabel.setText("Exported WAV: " + target.getFullPathName(),
                                     juce::dontSendNotification);
             }
             else
@@ -167,13 +297,13 @@ void MultiPolyWaveEditorAudioProcessorEditor::paint(juce::Graphics& g)
     g.setColour(juce::Colour(0xff2c3648));
     g.drawRect(waveBounds, 1);
 
-    // Center zero line
     const float midY = static_cast<float>(waveBounds.getCentreY());
     g.setColour(juce::Colour(0xff38465e));
     g.drawHorizontalLine(static_cast<int>(midY),
                          static_cast<float>(waveBounds.getX()),
                          static_cast<float>(waveBounds.getRight()));
 
+    const int spf = audioProcessor.getWavetableBuffer().getSamplesPerFrame();
     const int frameIdx = audioProcessor.previewFrameIndex.load(std::memory_order_relaxed);
     const auto& frameData = audioProcessor.getWavetableBuffer().getFrame(frameIdx);
 
@@ -181,10 +311,10 @@ void MultiPolyWaveEditorAudioProcessorEditor::paint(juce::Graphics& g)
     const float w = static_cast<float>(waveBounds.getWidth());
     const float halfH = static_cast<float>(waveBounds.getHeight()) * 0.45f;
 
-    for (int i = 0; i < multipoly::kFrameSamples; ++i)
+    for (int i = 0; i < spf; ++i)
     {
         const float x = static_cast<float>(waveBounds.getX()) +
-                        (static_cast<float>(i) / static_cast<float>(multipoly::kFrameSamples - 1)) * w;
+                        (static_cast<float>(i) / static_cast<float>(std::max(1, spf - 1))) * w;
         const float y = midY - (frameData[static_cast<size_t>(i)] * halfH);
         if (i == 0)
             wavePath.startNewSubPath(x, y);
@@ -199,17 +329,38 @@ void MultiPolyWaveEditorAudioProcessorEditor::paint(juce::Graphics& g)
 void MultiPolyWaveEditorAudioProcessorEditor::resized()
 {
     auto area = getLocalBounds().reduced(24);
-    auto topBar = area.removeFromTop(36);
+    auto row1 = area.removeFromTop(32);
 
-    importButton.setBounds(topBar.removeFromLeft(120));
-    topBar.removeFromLeft(10);
-    exportButton.setBounds(topBar.removeFromLeft(175));
-    topBar.removeFromLeft(10);
-    pitchSliceToggle.setBounds(topBar.removeFromLeft(145));
-    topBar.removeFromLeft(12);
-    statusLabel.setBounds(topBar);
+    importButton.setBounds(row1.removeFromLeft(110));
+    row1.removeFromLeft(8);
+    exportButton.setBounds(row1.removeFromLeft(115));
+    row1.removeFromLeft(8);
+    pitchSliceToggle.setBounds(row1.removeFromLeft(140));
+    row1.removeFromLeft(8);
+    autoApplyToggle.setBounds(row1.removeFromLeft(185));
+    row1.removeFromLeft(10);
+    statusLabel.setBounds(row1);
 
-    area.removeFromTop(232);
+    area.removeFromTop(8);
+    auto row2 = area.removeFromTop(48);
+
+    auto grpCol = row2.removeFromLeft(155);
+    filterGroupLabel.setBounds(grpCol.removeFromTop(18));
+    filterGroupBox.setBounds(grpCol);
+
+    row2.removeFromLeft(12);
+
+    auto selCol = row2.removeFromLeft(305);
+    instrumentSelectionLabel.setBounds(selCol.removeFromTop(18));
+    instrumentSelectionBox.setBounds(selCol);
+
+    row2.removeFromLeft(12);
+
+    auto sizeCol = row2.removeFromLeft(205);
+    frameSizeLabel.setBounds(sizeCol.removeFromTop(18));
+    frameSizeBox.setBounds(sizeCol);
+
+    area.removeFromTop(214);
 
     auto controls = area.removeFromTop(64);
     auto scrubArea = controls.removeFromLeft(controls.getWidth() / 2).reduced(4);

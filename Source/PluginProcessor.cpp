@@ -78,6 +78,7 @@ void MultiPolyWaveEditorAudioProcessor::getStateInformation(juce::MemoryBlock& d
     stream.writeFloat(masterGain.load());
     stream.writeInt(wavetable.getNumActiveFrames());
     stream.writeBool(pitchCycleSlicing.load());
+    stream.writeInt(wavetable.getSamplesPerFrame());
 }
 
 void MultiPolyWaveEditorAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
@@ -91,6 +92,8 @@ void MultiPolyWaveEditorAudioProcessor::setStateInformation(const void* data, in
     wavetable.setNumActiveFrames(stream.readInt());
     if (stream.getNumBytesRemaining() >= 1)
         pitchCycleSlicing.store(stream.readBool());
+    if (stream.getNumBytesRemaining() >= static_cast<juce::int64>(sizeof(int)))
+        wavetable.setSamplesPerFrame(stream.readInt(), false);
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
