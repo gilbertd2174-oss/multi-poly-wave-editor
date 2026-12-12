@@ -159,10 +159,55 @@ public:
         return static_cast<double>(bestLag);
     }
 
-    bool importAudioFile(const juce::File& file,
-                         int targetFrames,
-                         bool usePitchCycleSlicing,
-                         juce::String& errorOut)
+    bool extractSingleCycleFromMono(const std::vector<float>& mono,
+                                    double sampleRate,
+                                    bool usePitchCycleSlicing,
+                                    double normalizedPosition0to1,
+                                    std::array<float, kMaxFrameSamples>& outFrame) const noexcept
+    {
+        const int totalSourceSamples = static_cast<int>(mono.size());
+        if (totalSourceSamples <= 0)
+            return false;
+
+        const double periodSamples = usePitchCycleSlicing
+            ? estimatePitchPeriodSamples(mono, sampleRate)
+            : 0.0;
+
+        double sliceStart = 0.0;
+        double sliceLen = static_cast<double>(samplesPerFrame);
+
+        if (periodSamples > 4.0)
+        {
+            const double maxStart = std::max(0.0, static_cast<double>(totalSourceSamples) - periodSamples);
+            sliceStart = std::clamp(normalizedPosition0to1, 0.0, 1.0) * maxStart;
+            sliceLen = periodSamples;
+        }
+        else
+        {
+            const double maxStart = std::max(0.0, static_cast<double>(totalSourceSamples) - samplesPerFrame);
+            sliceStart = std::clamp(normalizedPosition0to1, 0.0, 1.0) * maxStart;
+            sliceLen = static_cast<double>(samplesPerFrame);
+        }
+
+        for (int s = 0; s < samplesPerFrame; ++s)
+        {
+            const double u = static_cast<double>(s) / static_cast<double>(samplesPerFrame);
+            const double srcIdxExact = sliceStart + u * sliceLen;
+            const int idx0 = std::clamp(static_cast<int>(std::floor(srcIdxExact)), 0, totalSourceSamples - 1);
+            const int idx1 = std::clamp(idx0 + 1, 0, totalSourceSamples - 1);
+            const float frac = static_cast<float>(srcIdxExact - std::floor(srcIdxExact));
+            const float sample = mono[static_cast<size_t>(idx0)] * (1.0f - frac) +
+                                 mono[static_cast<size_t>(idx1)] * frac;
+            outFrame[static_cast<size_t>(s)] = sample;
+        }
+
+        return true;
+    }
+
+    bool readFileToMono(const juce::File& file,
+                        std::vector<float>& monoOut,
+                        double& sampleRateOut,
+                        juce::String& errorOut) const
     {
         juce::AudioFormatManager formatManager;
         formatManager.registerBasicFormats();
@@ -170,72 +215,209 @@ public:
         std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(file));
         if (reader == nullptr)
         {
-            errorOut = "Unsupported or unreadable audio file.";
+            errorOut = "Unsupported or unreadable audio file: " + file.getFileName();
             return false;
         }
 
-        const int clampedFrames = std::clamp(targetFrames, 1, kMaxFrames);
         const int totalSourceSamples = static_cast<int>(std::min<juce::int64>(reader->lengthInSamples, 1 << 25));
         if (totalSourceSamples <= 0)
         {
-            errorOut = "Audio file is empty.";
+            errorOut = "Audio file is empty: " + file.getFileName();
             return false;
         }
 
         juce::AudioBuffer<float> tempBuffer(static_cast<int>(reader->numChannels), totalSourceSamples);
         reader->read(&tempBuffer, 0, totalSourceSamples, 0, true, true);
 
-        std::vector<float> mono(static_cast<size_t>(totalSourceSamples), 0.0f);
+        monoOut.assign(static_cast<size_t>(totalSourceSamples), 0.0f);
         const int numCh = tempBuffer.getNumChannels();
         for (int c = 0; c < numCh; ++c)
         {
             const float* chData = tempBuffer.getReadPointer(c);
             for (int i = 0; i < totalSourceSamples; ++i)
-                mono[static_cast<size_t>(i)] += chData[i] / static_cast<float>(numCh);
+                monoOut[static_cast<size_t>(i)] += chData[i] / static_cast<float>(numCh);
         }
 
-        const double periodSamples = usePitchCycleSlicing
-            ? estimatePitchPeriodSamples(mono, reader->sampleRate)
-            : 0.0;
+        sampleRateOut = reader->sampleRate > 0.0 ? reader->sampleRate : 48000.0;
+        return true;
+    }
 
+    bool importAudioFile(const juce::File& file,
+                         int targetFrames,
+                         bool usePitchCycleSlicing,
+                         juce::String& errorOut)
+    {
+        std::vector<float> mono;
+        double sr = 48000.0;
+        if (!readFileToMono(file, mono, sr, errorOut))
+            return false;
+
+        const int clampedFrames = std::clamp(targetFrames, 1, kMaxFrames);
         for (int f = 0; f < clampedFrames; ++f)
         {
-            double sliceStart = 0.0;
-            double sliceLen = static_cast<double>(samplesPerFrame);
-
-            if (periodSamples > 4.0)
-            {
-                const double maxStart = std::max(0.0, static_cast<double>(totalSourceSamples) - periodSamples);
-                sliceStart = (clampedFrames > 1)
-                    ? (static_cast<double>(f) / static_cast<double>(clampedFrames - 1)) * maxStart
-                    : 0.0;
-                sliceLen = periodSamples;
-            }
-            else
-            {
-                const double maxStart = std::max(0.0, static_cast<double>(totalSourceSamples) - samplesPerFrame);
-                sliceStart = (clampedFrames > 1)
-                    ? (static_cast<double>(f) / static_cast<double>(clampedFrames - 1)) * maxStart
-                    : 0.0;
-                sliceLen = static_cast<double>(samplesPerFrame);
-            }
-
-            for (int s = 0; s < samplesPerFrame; ++s)
-            {
-                const double u = static_cast<double>(s) / static_cast<double>(samplesPerFrame);
-                const double srcIdxExact = sliceStart + u * sliceLen;
-                const int idx0 = std::clamp(static_cast<int>(std::floor(srcIdxExact)), 0, totalSourceSamples - 1);
-                const int idx1 = std::clamp(idx0 + 1, 0, totalSourceSamples - 1);
-                const float frac = static_cast<float>(srcIdxExact - std::floor(srcIdxExact));
-                const float sample = mono[static_cast<size_t>(idx0)] * (1.0f - frac) +
-                                     mono[static_cast<size_t>(idx1)] * frac;
-                frames[static_cast<size_t>(f)][static_cast<size_t>(s)] = sample;
-            }
+            const double pos = (clampedFrames > 1)
+                ? (static_cast<double>(f) / static_cast<double>(clampedFrames - 1))
+                : 0.0;
+            extractSingleCycleFromMono(mono, sr, usePitchCycleSlicing, pos, frames[static_cast<size_t>(f)]);
         }
 
         numActiveFrames = clampedFrames;
         normalizePeak();
         return true;
+    }
+
+    int importMultipleAudioFiles(const juce::Array<juce::File>& files,
+                                 int targetFrames,
+                                 bool usePitchCycleSlicing,
+                                 bool crossfadeFrames,
+                                 int& loadedCountOut,
+                                 juce::String& summaryOut)
+    {
+        loadedCountOut = 0;
+        const int clampedFrames = std::clamp(targetFrames, 1, kMaxFrames);
+
+        std::vector<std::vector<float>> validMonos;
+        std::vector<double> validRates;
+        int failedCount = 0;
+
+        for (const auto& f : files)
+        {
+            if (!f.existsAsFile())
+            {
+                ++failedCount;
+                continue;
+            }
+            std::vector<float> mono;
+            double sr = 48000.0;
+            juce::String err;
+            if (readFileToMono(f, mono, sr, err))
+            {
+                validMonos.push_back(std::move(mono));
+                validRates.push_back(sr);
+            }
+            else
+            {
+                ++failedCount;
+            }
+        }
+
+        if (validMonos.empty())
+        {
+            summaryOut = "No valid audio files could be loaded (" + juce::String(failedCount) + " skipped).";
+            return 0;
+        }
+
+        const int numSources = static_cast<int>(validMonos.size());
+        loadedCountOut = numSources;
+
+        // Build base frames: if files >= clampedFrames, sample evenly across files;
+        // if fewer files than clampedFrames, distribute frames across files so every file contributes.
+        for (int f = 0; f < clampedFrames; ++f)
+        {
+            const double fileProgress = (clampedFrames > 1)
+                ? (static_cast<double>(f) / static_cast<double>(clampedFrames - 1)) *
+                  static_cast<double>(numSources - 1)
+                : 0.0;
+
+            const int srcIdx = std::clamp(static_cast<int>(std::round(fileProgress)), 0, numSources - 1);
+            double withinFilePos = 0.0;
+            if (numSources == 1)
+            {
+                withinFilePos = (clampedFrames > 1)
+                    ? (static_cast<double>(f) / static_cast<double>(clampedFrames - 1))
+                    : 0.0;
+            }
+            else
+            {
+                const double spanStart = std::floor(fileProgress);
+                withinFilePos = std::clamp(fileProgress - spanStart, 0.0, 1.0);
+            }
+
+            extractSingleCycleFromMono(validMonos[static_cast<size_t>(srcIdx)],
+                                       validRates[static_cast<size_t>(srcIdx)],
+                                       usePitchCycleSlicing,
+                                       withinFilePos,
+                                       frames[static_cast<size_t>(f)]);
+        }
+
+        if (crossfadeFrames && clampedFrames > 1)
+        {
+            const auto original = frames;
+            for (int f = 0; f < clampedFrames; ++f)
+            {
+                const int nextF = std::min(clampedFrames - 1, f + 1);
+                if (nextF == f)
+                    continue;
+
+                const float blend = 0.15f;
+                for (int s = 0; s < samplesPerFrame; ++s)
+                {
+                    const float a = original[static_cast<size_t>(f)][static_cast<size_t>(s)];
+                    const float b = original[static_cast<size_t>(nextF)][static_cast<size_t>(s)];
+                    frames[static_cast<size_t>(f)][static_cast<size_t>(s)] = (1.0f - blend) * a + blend * b;
+                }
+            }
+        }
+
+        numActiveFrames = clampedFrames;
+        normalizePeak();
+
+        summaryOut = "Loaded " + juce::String(numSources) + " wave file(s) into " +
+                     juce::String(clampedFrames) + " frames" +
+                     (failedCount > 0 ? (" (" + juce::String(failedCount) + " skipped)") : "");
+        return numSources;
+    }
+
+    int batchExportFilesAsWavetables(const juce::Array<juce::File>& inputFiles,
+                                     const juce::File& outputFolder,
+                                     int targetFrames,
+                                     bool usePitchCycleSlicing,
+                                     double sampleRate,
+                                     juce::String& summaryOut) const
+    {
+        if (!outputFolder.exists())
+            outputFolder.createDirectory();
+
+        if (!outputFolder.isDirectory())
+        {
+            summaryOut = "Batch export failed: target path is not a directory.";
+            return 0;
+        }
+
+        WavetableBuffer tempTable;
+        tempTable.setSamplesPerFrame(samplesPerFrame, false);
+
+        int exported = 0;
+        int failed = 0;
+
+        for (const auto& srcFile : inputFiles)
+        {
+            if (!srcFile.existsAsFile())
+            {
+                ++failed;
+                continue;
+            }
+
+            juce::String err;
+            if (!tempTable.importAudioFile(srcFile, targetFrames, usePitchCycleSlicing, err))
+            {
+                ++failed;
+                continue;
+            }
+
+            const juce::String outName = srcFile.getFileNameWithoutExtension() +
+                                         "_" + juce::String(samplesPerFrame) + "spf.wav";
+            const juce::File outFile = outputFolder.getChildFile(outName);
+            if (tempTable.exportWavetableWav(outFile, sampleRate, err))
+                ++exported;
+            else
+                ++failed;
+        }
+
+        summaryOut = "Batch exported " + juce::String(exported) + " wavetable WAV(s) to " +
+                     outputFolder.getFullPathName() +
+                     (failed > 0 ? (" (" + juce::String(failed) + " failed)") : "");
+        return exported;
     }
 
     void setSampleAtFrame(int frameIndex, int sampleIndex, float value) noexcept
